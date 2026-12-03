@@ -26,12 +26,28 @@ async function api(path,opts={}){
 const json=(method,data,prefer)=>({method,body:JSON.stringify(data),type:'application/json',prefer});
 async function refresh(){
   if(!session)return;
-  const rows=await api('/rest/v1/image_requests?select=id,prompt,status,created_at&status=neq.draft&order=created_at.desc&limit=20');
+  const rows=await api('/rest/v1/image_requests?select=id,prompt,status,result_path,created_at&status=neq.draft&order=created_at.desc&limit=20');
   $('jobs').replaceChildren(...(rows.length?rows.map(row=>{
     const li=document.createElement('li'), title=document.createElement('span'), small=document.createElement('small');
     title.textContent=row.prompt.length>130?row.prompt.slice(0,130)+'…':row.prompt;
     small.textContent=(statuses[row.status]||'Ожидает')+' · '+new Date(row.created_at).toLocaleString('ru');
-    li.append(title,small);return li;
+    li.append(title,small);
+    if(row.status==='done'&&row.result_path){
+      const download=document.createElement('button');download.type='button';download.className='link';download.textContent='Скачать картинку';
+      download.onclick=async()=>{
+        download.disabled=true;message();
+        try{
+          const path=row.result_path;
+          if(!session||!path.startsWith(session.user.id+'/')||!/^[-a-f0-9]+\/[-a-f0-9]+[.](png|jpg|webp)$/.test(path))throw Error('invalid path');
+          const response=await fetch(config.url+'/storage/v1/object/authenticated/image-request-results/'+path,{headers:{apikey:config.key,Authorization:'Bearer '+session.access_token}});
+          if(!response.ok)throw Error('download failed');
+          const blob=await response.blob();if(!['image/png','image/jpeg','image/webp'].includes(blob.type))throw Error('invalid result');
+          const url=URL.createObjectURL(blob), a=document.createElement('a');a.href=url;a.download='illustration.'+path.split('.').pop();document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+        }catch{message('Не удалось скачать картинку. Обнови список и попробуй снова.',true);}finally{download.disabled=false;}
+      };
+      li.append(download);
+    }
+    return li;
   }):[Object.assign(document.createElement('li'),{textContent:'Заявок пока нет.'})]));
 }
 function refreshSafely(){return refresh().catch(()=>message('Не удалось обновить список заявок. Попробуй ещё раз.',true));}
