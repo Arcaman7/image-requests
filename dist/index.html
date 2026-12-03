@@ -1,0 +1,12 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#172b25"><title>Бюро иллюстраций</title><link rel="stylesheet" href="style.css"><script type="module" src="app.js"></script></head>
+<body><main><header><span class="mark" aria-hidden="true">✷</span><span>БЮРО ИЛЛЮСТРАЦИЙ</span><button id="logout" type="button" class="link" hidden>Выйти</button></header>
+<section class="hero"><p class="eyebrow">ПРИЁМ ЗАЯВОК</p><h1>Что нарисуем?</h1><p>Опиши идею, а если есть пример или исходный материал, прикрепи его к заявке.</p></section>
+<p id="setup" class="notice" hidden>База ещё не подключена. Отправка станет доступна после настройки.</p>
+<form id="login" class="card" hidden><h2>Вход в бюро</h2><p class="muted">Войди, чтобы отправлять заявки и видеть их статусы.</p><label>Почта<input name="email" type="email" autocomplete="username" required></label><label>Пароль<input name="password" type="password" autocomplete="current-password" required></label><button class="primary" value="login">Войти</button> <button class="link" value="signup">Зарегистрироваться</button></form>
+<form id="request" class="card"><div class="labelrow"><label for="prompt">Описание задачи</label><span id="count" class="muted">0 / 4000</span></div>
+<textarea id="prompt" name="prompt" rows="6" required maxlength="4000" placeholder="Например: сделай яркую иллюстрацию для урока о Солнечной системе. Планеты должны быть подписаны, фон тёмно-синий."></textarea>
+<label class="upload"><span class="attach">Прикрепить файл <span class="muted">(необязательно)</span></span><input id="file" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,.txt"></label><p class="muted hint">JPG, PNG, WebP, PDF или TXT, до 10 МБ.</p>
+<button id="submit" class="primary">Отправить заявку</button></form>
+<p id="message" aria-live="polite"></p>
+<section id="history" class="card" hidden><div class="labelrow"><h2>Мои заявки</h2><button class="link" id="refresh" type="button">Обновить</button></div><ul id="jobs"></ul></section>
+<footer>Прикрепляй только материалы, которыми можешь поделиться для обработки заявки.</footer></main></body></html>

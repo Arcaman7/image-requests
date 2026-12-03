@@ -1,0 +1,67 @@
+import {config} from './config.js';
+const $=id=>document.getElementById(id);
+const form=$('request'), login=$('login'), submit=$('submit'), prompt=$('prompt');
+const enabled=Boolean(config.url&&config.key);
+let session=null;
+const storageKey='illustration-bureau-session';
+const statuses={pending:'Ожидает',processing:'В работе',done:'Готово',failed:'Ошибка'};
+const types={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',pdf:'application/pdf',txt:'text/plain'};
+function message(s='',error=false){$('message').textContent=s;$('message').classList.toggle('error',error);}
+function state(s){
+  session=s;
+  try { if(s)sessionStorage.setItem(storageKey,JSON.stringify(s));else sessionStorage.removeItem(storageKey); }catch{}
+  login.hidden=!enabled||!!s; form.hidden=enabled&&!s;
+  $('history').hidden=!s; $('logout').hidden=!s; submit.disabled=!enabled;
+  if(!s)$('jobs').replaceChildren();
+}
+async function api(path,opts={}){
+  const headers={apikey:config.key};
+  if(session?.access_token)headers.Authorization='Bearer '+session.access_token;
+  if(opts.type)headers['Content-Type']=opts.type;
+  if(opts.prefer)headers.Prefer=opts.prefer;
+  const r=await fetch(config.url+path,{method:opts.method||'GET',headers,body:opts.body});
+  if(!r.ok){const err=await r.json().catch(()=>({}));if(r.status===401&&session)state(null);throw Error(err.message||err.msg||err.error_description||'Не удалось выполнить запрос. Попробуй ещё раз.');}
+  const body=await r.text();return body?JSON.parse(body):null;
+}
+const json=(method,data,prefer)=>({method,body:JSON.stringify(data),type:'application/json',prefer});
+async function refresh(){
+  if(!session)return;
+  const rows=await api('/rest/v1/image_requests?select=id,prompt,status,created_at&status=neq.draft&order=created_at.desc&limit=20');
+  $('jobs').replaceChildren(...(rows.length?rows.map(row=>{
+    const li=document.createElement('li'), title=document.createElement('span'), small=document.createElement('small');
+    title.textContent=row.prompt.length>130?row.prompt.slice(0,130)+'…':row.prompt;
+    small.textContent=(statuses[row.status]||'Ожидает')+' · '+new Date(row.created_at).toLocaleString('ru');
+    li.append(title,small);return li;
+  }):[Object.assign(document.createElement('li'),{textContent:'Заявок пока нет.'})]));
+}
+function refreshSafely(){return refresh().catch(()=>message('Не удалось обновить список заявок. Попробуй ещё раз.',true));}
+login.addEventListener('submit',async e=>{
+  e.preventDefault();message();const data=new FormData(login), buttons=[...login.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);
+  try{const signup=e.submitter?.value==='signup';const s=await api(signup?'/auth/v1/signup?redirect_to='+encodeURIComponent(location.origin+location.pathname):'/auth/v1/token?grant_type=password',json('POST',{email:data.get('email'),password:data.get('password')}));if(s.access_token){state(s);login.reset();await refreshSafely();}else if(signup){message('Проверь почту: подтверди адрес, затем войди с тем же паролем.');}}
+  catch{message(e.submitter?.value==='signup'?'Не удалось зарегистрироваться. Проверь почту и выбери пароль не короче 8 символов.':'Не удалось войти. Проверь почту и пароль.',true);}
+  finally{buttons.forEach(b=>b.disabled=false);}
+});
+$('logout').onclick=()=>{state(null);form.reset();prompt.dispatchEvent(new Event('input'));message();};
+$('refresh').onclick=refreshSafely;
+prompt.oninput=()=>{$('count').textContent=prompt.value.length+' / 4000';};
+form.addEventListener('submit',async e=>{
+  e.preventDefault();if(!session)return;
+  const description=prompt.value.trim(), file=$('file').files[0], ext=file?.name.split('.').pop()?.toLowerCase();
+  if(!description){message('Добавь описание задачи.',true);return;}
+  if(file&&(!Object.hasOwn(types,ext)||file.size<1||file.size>10*1024*1024)){message('Выбери файл указанного формата размером до 10 МБ.',true);return;}
+  submit.disabled=true;submit.textContent='Отправляю…';message();
+  const id=crypto.randomUUID(), path=file?session.user.id+'/'+id+'.'+ext:null;
+  try{
+    await api('/rest/v1/image_requests',json('POST',{id,prompt:description,input_path:path,status:file?'draft':'pending'},'return=minimal'));
+    if(file){
+      await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body:file,type:types[ext]});
+      await api('/rest/v1/image_requests?id=eq.'+id,json('PATCH',{status:'pending'},'return=representation')).then(rows=>{if(rows?.[0]?.status!=='pending')throw Error('not confirmed');});
+    }
+    form.reset();prompt.dispatchEvent(new Event('input'));message('Заявка отправлена и добавлена в очередь.');await refreshSafely();
+  }catch(err){
+    message(err.message==='daily_request_limit'?'На сегодня достигнут лимит заявок.':'Отправка не подтверждена. Обнови список заявок перед повторной попыткой.',true);
+  }finally{submit.textContent='Отправить заявку';submit.disabled=!enabled;}
+});
+$('setup').hidden=enabled;
+state(null);
+if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.expires_at>Date.now()/1000){state(saved);refreshSafely();}}catch{}}
