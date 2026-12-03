@@ -2,7 +2,8 @@ import {config} from './config.js';
 const $=id=>document.getElementById(id);
 const form=$('request'), login=$('login'), submit=$('submit'), prompt=$('prompt');
 const enabled=Boolean(config.url&&config.key);
-let session=null;
+let session=null, attachments=[], sending=false;
+const maxFiles=5, fileInput=$('file');
 const storageKey='illustration-bureau-session';
 const statuses={pending:'Ожидает',processing:'В работе',done:'Готово',failed:'Ошибка'};
 const types={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',pdf:'application/pdf',txt:'text/plain'};
@@ -57,27 +58,61 @@ login.addEventListener('submit',async e=>{
   catch{message(e.submitter?.value==='signup'?'Не удалось зарегистрироваться. Проверь почту и выбери пароль не короче 8 символов.':'Не удалось войти. Проверь почту и пароль.',true);}
   finally{buttons.forEach(b=>b.disabled=false);}
 });
-$('logout').onclick=()=>{state(null);form.reset();prompt.dispatchEvent(new Event('input'));message();};
+function renderFiles(){
+  const list=$('files');
+  list.hidden=!attachments.length;
+  list.replaceChildren(...attachments.map(({file},i)=>{
+    const row=document.createElement('li'), name=document.createElement('span'), remove=document.createElement('button');
+    name.textContent=(i+1)+'. '+file.name;
+    remove.type='button';remove.className='link';remove.textContent='Убрать';remove.disabled=sending;
+    remove.setAttribute('aria-label','Убрать файл '+(i+1)+': '+file.name);
+    remove.onclick=()=>{attachments.splice(i,1);renderFiles();message();(list.querySelectorAll('button')[i]||fileInput).focus();};
+    row.append(name,remove);return row;
+  }));
+  $('file-count').textContent=attachments.length+' из '+maxFiles;
+}
+fileInput.onchange=()=>{
+  const selected=[...fileInput.files];fileInput.value='';
+  if(sending||!selected.length)return;
+  const incoming=selected.map(file=>({file,ext:file.name.split('.').pop()?.toLowerCase()}));
+  if(attachments.length+incoming.length>maxFiles){message('Можно прикрепить не больше 5 файлов к одной заявке.',true);return;}
+  if(incoming.some(({file,ext})=>!Object.hasOwn(types,ext)||file.size<1||file.size>10*1024*1024)){
+    message('Поддерживаются JPG, PNG, WebP, PDF и TXT. Каждый файл должен быть не пустым и не больше 10 МБ.',true);return;
+  }
+  attachments.push(...incoming);renderFiles();message();
+};
+$('logout').onclick=()=>{state(null);form.reset();attachments=[];renderFiles();prompt.dispatchEvent(new Event('input'));message();};
 $('refresh').onclick=refreshSafely;
-prompt.oninput=()=>{$('count').textContent=prompt.value.length+' / 4000';};
+prompt.oninput=()=>$('count').textContent=prompt.value.length+' / 4000';
 form.addEventListener('submit',async e=>{
-  e.preventDefault();if(!session)return;
-  const description=prompt.value.trim(), file=$('file').files[0], ext=file?.name.split('.').pop()?.toLowerCase();
+  e.preventDefault();if(!session||sending)return;
+  const description=prompt.value.trim();
   if(!description){message('Добавь описание задачи.',true);return;}
-  if(file&&(!Object.hasOwn(types,ext)||file.size<1||file.size>10*1024*1024)){message('Выбери файл указанного формата размером до 10 МБ.',true);return;}
-  submit.disabled=true;submit.textContent='Отправляю…';message();
-  const id=crypto.randomUUID(), path=file?session.user.id+'/'+id+'.'+ext:null;
+  sending=true;submit.disabled=true;fileInput.disabled=true;$('logout').disabled=true;prompt.readOnly=true;
+  submit.textContent='Отправляю…';renderFiles();message();
+  const id=crypto.randomUUID(), owner=session.user.id;
+  const files=attachments.map(({file,ext},i)=>({file,ext,path:owner+'/'+id+(i?'-'+(i+1):'')+'.'+ext}));
+  const request={id,prompt:description,input_path:files[0]?.path??null,status:files.length?'draft':'pending'};
+  if(files.length>1)request.extra_input_paths=files.slice(1).map(f=>f.path);
   try{
-    await api('/rest/v1/image_requests',json('POST',{id,prompt:description,input_path:path,status:file?'draft':'pending'},'return=minimal'));
-    if(file){
+    await api('/rest/v1/image_requests',json('POST',request,'return=minimal'));
+    for(const [i,{file,ext,path}] of files.entries()){
+      message('Загружаю файл '+(i+1)+' из '+files.length+'…');
       await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body:file,type:types[ext]});
-      await api('/rest/v1/image_requests?id=eq.'+id,json('PATCH',{status:'pending'},'return=representation')).then(rows=>{if(rows?.[0]?.status!=='pending')throw Error('not confirmed');});
     }
-    form.reset();prompt.dispatchEvent(new Event('input'));message('Заявка отправлена и добавлена в очередь.');await refreshSafely();
+    if(files.length){
+      const rows=await api('/rest/v1/image_requests?id=eq.'+id,json('PATCH',{status:'pending'},'return=representation'));
+      if(rows?.[0]?.status!=='pending')throw Error('not confirmed');
+    }
+    form.reset();attachments=[];prompt.dispatchEvent(new Event('input'));message('Заявка отправлена и добавлена в очередь.');await refreshSafely();
   }catch(err){
     message(err.message==='daily_request_limit'?'На сегодня достигнут лимит заявок.':'Отправка не подтверждена. Обнови список заявок перед повторной попыткой.',true);
-  }finally{submit.textContent='Отправить заявку';submit.disabled=!enabled;}
+  }finally{
+    sending=false;submit.textContent='Отправить заявку';submit.disabled=!enabled;fileInput.disabled=false;$('logout').disabled=false;prompt.readOnly=false;renderFiles();
+  }
 });
 $('setup').hidden=enabled;
-state(null);
-if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.expires_at>Date.now()/1000){state(saved);refreshSafely();}}catch{}}
+let savedSession=null;
+if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.expires_at>Date.now()/1000)savedSession=saved;}catch{}}
+state(savedSession);
+if(savedSession)refreshSafely();
