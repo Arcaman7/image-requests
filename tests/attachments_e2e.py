@@ -22,6 +22,8 @@ def handle(r):
     if m=='OPTIONS':
         return r.fulfill(status=204,headers={'Access-Control-Allow-Origin':'*','Access-Control-Allow-Headers':'*','Access-Control-Allow-Methods':'GET,POST,PATCH,OPTIONS'})
     headers={'Access-Control-Allow-Origin':'*'}
+    if p=='/rest/v1/image_request_events':
+        return r.fulfill(status=201,headers=headers)
     if m=='GET':
         return r.fulfill(json=[],headers=headers)
     if p.startswith('/rest/v1/image_requests'):

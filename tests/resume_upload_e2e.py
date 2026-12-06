@@ -23,6 +23,8 @@ def handle(r):
         assert q['grant_type']==['refresh_token']
         return respond({'user':{'id':owner},'access_token':'fresh','refresh_token':'next','expires_at':4102444800})
     assert req.headers['authorization']=='Bearer fresh',req.headers['authorization']
+    if p=='/rest/v1/image_request_events':
+        return r.fulfill(status=201,headers=headers)
     if p=='/storage/v1/object/list/image-request-inputs':
         d=req.post_data_json;assert d['prefix']==owner
         return respond([{'name':k.split('/')[1]} for k in objects if d['search'] in k])
