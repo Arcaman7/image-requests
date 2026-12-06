@@ -53,6 +53,26 @@ const fields='id,prompt,status,result_path,created_at,input_path,extra_input_pat
 const requestUrl='/rest/v1/image_requests';
 const requestById=id=>requestUrl+'?id=eq.'+encodeURIComponent(id);
 const readJob=async id=>(await api(requestById(id)+'&select='+fields))?.[0];
+function classifyRequestError(error,stage){
+  if(error?.status>=400&&error.status<=599)return {error_kind:'http',http_status:error.status};
+  if(error?.message==='session_expired')return {error_kind:'session'};
+  if(stage==='file_read')return {error_kind:'file_read'};
+  if(error?.name==='TimeoutError'||error?.name==='AbortError')return {error_kind:'timeout'};
+  if(error?.name==='TypeError')return {error_kind:'network_or_cors'};
+  if(error?.message==='not confirmed')return {error_kind:'not_confirmed'};
+  return {error_kind:'unknown'};
+}
+function requestLogger(id,owner){
+  const attempt=crypto.randomUUID();let step=0;
+  return (event,detail={})=>{
+    if(session?.user?.id!==owner||!session.access_token)return;
+    const body=JSON.stringify({request_id:id,attempt_id:attempt,step:++step,event,...detail});
+    // Diagnostics are best effort: never delay upload or change authentication state.
+    void fetch(config.url+'/rest/v1/image_request_events',{
+      method:'POST',headers:{...headersFor(session),'Content-Type':'application/json',Prefer:'return=minimal'},body,keepalive:true
+    }).catch(()=>{});
+  };
+}
 function expectedPaths(row){return [row.input_path,...(row.extra_input_paths||[])].filter(Boolean);}
 function extension(path){return path.split('.').pop();}
 async function missingPaths(row){
@@ -94,7 +114,7 @@ async function refresh(){
   $('jobs').replaceChildren(...(rows.length?rows.map(row=>{
     const li=document.createElement('li'), title=document.createElement('span'), small=document.createElement('small');
     title.textContent=row.prompt.length>130?row.prompt.slice(0,130)+'…':row.prompt;
-    small.textContent=(statuses[row.status]||'Ожидает')+' · '+new Date(row.created_at).toLocaleString('ru');
+    small.textContent=(statuses[row.status]||'Ожидает')+' · '+new Date(row.created_at).toLocaleString('ru')+' · № '+row.id.slice(0,8);
     li.append(title,small);
     if(row.status==='draft'){
       const retry=document.createElement('button');retry.type='button';retry.className='link';
@@ -176,19 +196,29 @@ form.addEventListener('submit',async e=>{
   const files=attachments.map(({file,ext},i)=>({file,ext,path:names[i]}));
   const request={id,prompt:description,input_path:files[0]?.path??null,status:files.length?'draft':'pending'};
   if(files.length>1)request.extra_input_paths=files.slice(1).map(f=>f.path);
-  let confirmed=false;
+  let confirmed=false, stage='record', fileNumber=null;
+  const log=requestLogger(id,owner);
   try{
     if(!resume)await api(requestUrl,json('POST',request,'return=minimal'));
+    log(resume?'submission_resumed':'submission_started');
     for(const [i,{file,ext,path}] of files.entries()){
       message('Загружаю файл '+(i+1)+' из '+files.length+'…');
-      await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body:await file.arrayBuffer(),type:types[ext],signal:AbortSignal.timeout?.(90000)});
+      fileNumber=resume?expectedPaths(resume.job).indexOf(path)+1:i+1;
+      stage='file_read';log('file_read_started',{attachment_no:fileNumber});
+      const body=await file.arrayBuffer();
+      stage='file_upload';log('file_upload_started',{attachment_no:fileNumber});
+      await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body,type:types[ext],signal:AbortSignal.timeout?.(90000)});
+      log('file_uploaded',{attachment_no:fileNumber});
     }
     if(resume||files.length){
+      stage='confirm';log('confirmation_started');
       const rows=await api(requestById(id),json('PATCH',{status:'pending'},'return=representation'));
       if(rows?.[0]?.status!=='pending')throw Error('not confirmed');
     }
     confirmed=true;
   }catch(err){
+    if(stage==='file_read'||stage==='file_upload')log('file_failed',{attachment_no:fileNumber,...classifyRequestError(err,stage)});
+    if(stage==='confirm')log('confirmation_failed',classifyRequestError(err,stage));
     let saved, missing;
     if(session?.user.id===owner){
       try{saved=await readJob(id);if(saved?.status==='draft')missing=await missingPaths(saved);}catch{}
