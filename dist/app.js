@@ -8,45 +8,85 @@ const storageKey='illustration-bureau-session';
 const statuses={draft:'Не отправлена: загрузка не завершена',pending:'Ожидает',processing:'В работе',done:'Готово',failed:'Ошибка'};
 const types={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',pdf:'application/pdf',txt:'text/plain'};
 function message(s='',error=false){$('message').textContent=s;$('message').classList.toggle('error',error);}
-function state(s){
-  session=s;
-  try { if(s)sessionStorage.setItem(storageKey,JSON.stringify(s));else sessionStorage.removeItem(storageKey); }catch{}
-  login.hidden=!enabled||!!s; form.hidden=enabled&&!s;
-  $('history').hidden=!s; $('logout').hidden=!s; submit.disabled=!enabled;
-  if(!s){$('jobs').replaceChildren();leaveResume();}
+const authLock=storageKey+'-refresh';
+const invalidSessionCodes=new Set(['refresh_token_not_found','refresh_token_already_used','session_not_found','session_expired','user_not_found','user_banned']);
+let persistent=false;
+try { const probe=storageKey+'-probe';localStorage.setItem(probe,'1');localStorage.removeItem(probe);persistent=true; }catch{}
+function decodeSession(raw){
+  try{
+    const s=JSON.parse(raw);
+    return s?.user?.id&&s.access_token&&(s.refresh_token||s.expires_at>Date.now()/1000)?s:null;
+  }catch{return null;}
 }
+function storedSession(){return decodeSession(localStorage.getItem(storageKey));}
+function state(s,persist=true){
+  const old=session;session=s;
+  if(persist){
+    try { if(s&&persistent)localStorage.setItem(storageKey,JSON.stringify(s));else if(persistent)localStorage.removeItem(storageKey); }catch{persistent=false;}
+    try { sessionStorage.removeItem(storageKey); }catch{}
+  }
+  login.hidden=!enabled||!!s; form.hidden=enabled&&!s;
+  $('history').hidden=!s; $('logout').hidden=!s; submit.disabled=!enabled||sending||preparing;
+  if(!s||(old&&old.user.id!==s.user.id)){$('jobs').replaceChildren();leaveResume();}
+}
+function sameToken(a,b){return a?.access_token===b?.access_token&&a?.refresh_token===b?.refresh_token;}
+function syncSession(){
+  if(!persistent)return;
+  try { const s=storedSession();if(!sameToken(session,s))state(s,false); }catch{}
+}
+function withAuthLock(fn){return navigator.locks?.request?navigator.locks.request(authLock,fn):fn();}
 function headersFor(s){return {apikey:config.key,...(s?.access_token?{Authorization:'Bearer '+s.access_token}:{})};}
 const json=(method,data,prefer)=>({method,body:JSON.stringify(data),type:'application/json',prefer});
+function normalizedSession(s){
+  const until=Number(s.expires_at)|| (s.expires_in?Math.floor(Date.now()/1000)+Number(s.expires_in):0);
+  return {...s,expires_at:until};
+}
+function due(s){return !!s?.expires_at&&s.expires_at<=Date.now()/1000+30;}
 async function renew(s){
-  if(session!==s)return session?.user?.id===s.user.id;
   if(authRefresh?.from===s)return authRefresh.promise;
-  if(!s.refresh_token){state(null);return false;}
+  if(!sameToken(session,s))return session?.user?.id===s.user.id;
   const entry={from:s};
-  entry.promise=(async()=>{
-    const r=await fetch(config.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:s.refresh_token})});
-    if(!r.ok){if(session===s&&[400,401,403].includes(r.status))state(null);return false;}
+  entry.promise=withAuthLock(async()=>{
+    syncSession();
+    if(!sameToken(session,s))return session?.user?.id===s.user.id;
+    if(!s.refresh_token){state(null);return false;}
+    const r=await fetch(config.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:s.refresh_token}),signal:AbortSignal.timeout(15000)});
+    syncSession();
+    if(!sameToken(session,s))return session?.user?.id===s.user.id;
+    if(!r.ok){
+      const err=await r.json().catch(()=>({}));
+      if([400,401,403].includes(r.status)&&invalidSessionCodes.has(err.error_code||err.code)){
+        syncSession();if(sameToken(session,s))state(null);
+      }
+      return session?.user?.id===s.user.id&&!sameToken(session,s);
+    }
     const next=await r.json();
-    if(session!==s||next.user?.id!==s.user.id||!next.access_token)return false;
-    state(next);return true;
-  })().finally(()=>{if(authRefresh===entry)authRefresh=null;});
+    syncSession();
+    if(!sameToken(session,s)||next.user?.id!==s.user.id||!next.access_token||!next.refresh_token)return false;
+    state(normalizedSession(next));return true;
+  }).finally(()=>{if(authRefresh===entry)authRefresh=null;});
   authRefresh=entry;return entry.promise;
 }
-async function api(path,opts={}){
+async function request(path,opts={}){
   const before=session;const auth=path.startsWith('/auth/');
-  if(!auth&&before?.expires_at&&before.expires_at<=Date.now()/1000+15 && !await renew(before))throw Error('session_expired');
-  async function send(){
-    const headers=headersFor(session);
+  if(!auth&&due(before)&&!await renew(before))throw Error(session?'auth_unavailable':'session_expired');
+  if(!auth&&before?.user?.id!==session?.user?.id)throw Error('session_expired');
+  async function send(s){
+    const headers=headersFor(s);
     if(opts.type)headers['Content-Type']=opts.type;
     if(opts.prefer)headers.Prefer=opts.prefer;
     return fetch(config.url+path,{method:opts.method||'GET',headers,body:opts.body,signal:opts.signal});
   }
-  const used=session;let r=await send();
-  if(!auth&&r.status===401&&used&&await renew(used))r=await send();
+  const used=session;let r=await send(used);
+  if(!auth&&r.status===401&&used&&await renew(used)&&session?.user?.id===used.user.id)r=await send(session);
   if(!r.ok){
-    if(!auth&&r.status===401&&session?.user?.id===used?.user?.id)state(null);
     const err=await r.json().catch(()=>({}));const error=Error(err.message||err.msg||err.error_description||'Не удалось выполнить запрос.');
     error.status=r.status;throw error;
   }
+  return r;
+}
+async function api(path,opts={}){
+  const r=await request(path,opts);
   const body=await r.text();return body?JSON.parse(body):null;
 }
 const fields='id,prompt,status,result_path,created_at,input_path,extra_input_paths';
@@ -127,7 +167,7 @@ async function refresh(){
         try{
           const path=row.result_path;
           if(!session||!path.startsWith(session.user.id+'/')||!/^[-a-f0-9]+\/[-a-f0-9]+[.](png|jpg|webp)$/.test(path))throw Error('invalid path');
-          const response=await fetch(config.url+'/storage/v1/object/authenticated/image-request-results/'+path,{headers:headersFor(session)});
+          const response=await request('/storage/v1/object/authenticated/image-request-results/'+path);
           if(!response.ok)throw Error('download failed');
           const blob=await response.blob();if(!['image/png','image/jpeg','image/webp'].includes(blob.type))throw Error('invalid result');
           const url=URL.createObjectURL(blob), a=document.createElement('a');a.href=url;a.download='illustration.'+path.split('.').pop();document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -138,10 +178,12 @@ async function refresh(){
     return li;
   }):[Object.assign(document.createElement('li'),{textContent:'Заявок пока нет.'})]));
 }
-function refreshSafely(){return refresh().catch(()=>message('Не удалось обновить список заявок. Попробуй ещё раз.',true));}
+function refreshSafely(){return refresh().catch(()=>{
+  message(session?'Не удалось обновить список заявок. Проверь интернет и нажми «Обновить».':'Сеанс закончился. Войди снова.',true);
+});}
 login.addEventListener('submit',async e=>{
   e.preventDefault();message();const data=new FormData(login), buttons=[...login.querySelectorAll('button')];buttons.forEach(b=>b.disabled=true);
-  try{const signup=e.submitter?.value==='signup';const s=await api(signup?'/auth/v1/signup?redirect_to='+encodeURIComponent(location.origin+location.pathname):'/auth/v1/token?grant_type=password',json('POST',{email:data.get('email'),password:data.get('password')}));if(s.access_token){state(s);login.reset();await refreshSafely();}else if(signup){message('Проверь почту: подтверди адрес, затем войди с тем же паролем.');}}
+  try{const signup=e.submitter?.value==='signup';const s=await api(signup?'/auth/v1/signup?redirect_to='+encodeURIComponent(location.origin+location.pathname):'/auth/v1/token?grant_type=password',json('POST',{email:data.get('email'),password:data.get('password')}));if(s.access_token){state(normalizedSession(s));login.reset();await refreshSafely();}else if(signup){message('Проверь почту: подтверди адрес, затем войди с тем же паролем.');}}
   catch{message(e.submitter?.value==='signup'?'Не удалось зарегистрироваться. Проверь почту и выбери пароль не короче 8 символов.':'Не удалось войти. Проверь почту и пароль.',true);}
   finally{buttons.forEach(b=>b.disabled=false);}
 });
@@ -178,7 +220,10 @@ fileInput.onchange=()=>{
   }
   attachments.push(...incoming);renderFiles();message();
 };
-$('logout').onclick=()=>{state(null);leaveResume();message();};
+$('logout').onclick=()=>{
+  // Clear this browser immediately, also invalidating outstanding refresh responses.
+  state(null);message();
+};
 $('cancel-resume').onclick=()=>{leaveResume();message('Черновик сохранён в «Моих заявках».');};
 $('refresh').onclick=refreshSafely;
 prompt.oninput=()=>$('count').textContent=prompt.value.length+' / 4000';
@@ -245,6 +290,19 @@ form.addEventListener('submit',async e=>{
 });
 $('setup').hidden=enabled;
 let savedSession=null;
-if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.access_token&&(saved.refresh_token||saved.expires_at>Date.now()/1000))savedSession=saved;}catch{}}
-state(savedSession);
+if(enabled){
+  try{if(persistent)savedSession=storedSession();}catch{}
+  if(!savedSession)try{savedSession=decodeSession(sessionStorage.getItem(storageKey));}catch{}
+}
+state(savedSession,!!savedSession);
+window.addEventListener('storage',e=>{
+  if(!persistent||e.storageArea!==localStorage||(e.key!==storageKey&&e.key!==null))return;
+  const old=session?.user?.id;syncSession();
+  if(!session){try{sessionStorage.removeItem(storageKey);}catch{}message();}
+  else if(old!==session.user.id)void refreshSafely();
+});
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'&&due(session))void refreshSafely();
+});
+window.addEventListener('online',()=>{if(session)void refreshSafely();});
 if(savedSession)refreshSafely();
