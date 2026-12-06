@@ -2,10 +2,10 @@ import {config} from './config.js';
 const $=id=>document.getElementById(id);
 const form=$('request'), login=$('login'), submit=$('submit'), prompt=$('prompt');
 const enabled=Boolean(config.url&&config.key);
-let session=null, attachments=[], sending=false;
+let session=null, attachments=[], sending=false, resume=null, authRefresh=null, preparing=false;
 const maxFiles=5, fileInput=$('file');
 const storageKey='illustration-bureau-session';
-const statuses={pending:'Ожидает',processing:'В работе',done:'Готово',failed:'Ошибка'};
+const statuses={draft:'Не отправлена: загрузка не завершена',pending:'Ожидает',processing:'В работе',done:'Готово',failed:'Ошибка'};
 const types={png:'image/png',jpg:'image/jpeg',jpeg:'image/jpeg',webp:'image/webp',pdf:'application/pdf',txt:'text/plain'};
 function message(s='',error=false){$('message').textContent=s;$('message').classList.toggle('error',error);}
 function state(s){
@@ -13,26 +13,93 @@ function state(s){
   try { if(s)sessionStorage.setItem(storageKey,JSON.stringify(s));else sessionStorage.removeItem(storageKey); }catch{}
   login.hidden=!enabled||!!s; form.hidden=enabled&&!s;
   $('history').hidden=!s; $('logout').hidden=!s; submit.disabled=!enabled;
-  if(!s)$('jobs').replaceChildren();
+  if(!s){$('jobs').replaceChildren();leaveResume();}
+}
+function headersFor(s){return {apikey:config.key,...(s?.access_token?{Authorization:'Bearer '+s.access_token}:{})};}
+const json=(method,data,prefer)=>({method,body:JSON.stringify(data),type:'application/json',prefer});
+async function renew(s){
+  if(session!==s)return session?.user?.id===s.user.id;
+  if(authRefresh?.from===s)return authRefresh.promise;
+  if(!s.refresh_token){state(null);return false;}
+  const entry={from:s};
+  entry.promise=(async()=>{
+    const r=await fetch(config.url+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:config.key,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:s.refresh_token})});
+    if(!r.ok){if(session===s&&[400,401,403].includes(r.status))state(null);return false;}
+    const next=await r.json();
+    if(session!==s||next.user?.id!==s.user.id||!next.access_token)return false;
+    state(next);return true;
+  })().finally(()=>{if(authRefresh===entry)authRefresh=null;});
+  authRefresh=entry;return entry.promise;
 }
 async function api(path,opts={}){
-  const headers={apikey:config.key};
-  if(session?.access_token)headers.Authorization='Bearer '+session.access_token;
-  if(opts.type)headers['Content-Type']=opts.type;
-  if(opts.prefer)headers.Prefer=opts.prefer;
-  const r=await fetch(config.url+path,{method:opts.method||'GET',headers,body:opts.body});
-  if(!r.ok){const err=await r.json().catch(()=>({}));if(r.status===401&&session)state(null);throw Error(err.message||err.msg||err.error_description||'Не удалось выполнить запрос. Попробуй ещё раз.');}
+  const before=session;const auth=path.startsWith('/auth/');
+  if(!auth&&before?.expires_at&&before.expires_at<=Date.now()/1000+15 && !await renew(before))throw Error('session_expired');
+  async function send(){
+    const headers=headersFor(session);
+    if(opts.type)headers['Content-Type']=opts.type;
+    if(opts.prefer)headers.Prefer=opts.prefer;
+    return fetch(config.url+path,{method:opts.method||'GET',headers,body:opts.body,signal:opts.signal});
+  }
+  const used=session;let r=await send();
+  if(!auth&&r.status===401&&used&&await renew(used))r=await send();
+  if(!r.ok){
+    if(!auth&&r.status===401&&session?.user?.id===used?.user?.id)state(null);
+    const err=await r.json().catch(()=>({}));const error=Error(err.message||err.msg||err.error_description||'Не удалось выполнить запрос.');
+    error.status=r.status;throw error;
+  }
   const body=await r.text();return body?JSON.parse(body):null;
 }
-const json=(method,data,prefer)=>({method,body:JSON.stringify(data),type:'application/json',prefer});
+const fields='id,prompt,status,result_path,created_at,input_path,extra_input_paths';
+const requestUrl='/rest/v1/image_requests';
+const requestById=id=>requestUrl+'?id=eq.'+encodeURIComponent(id);
+const readJob=async id=>(await api(requestById(id)+'&select='+fields))?.[0];
+function expectedPaths(row){return [row.input_path,...(row.extra_input_paths||[])].filter(Boolean);}
+function extension(path){return path.split('.').pop();}
+async function missingPaths(row){
+  const prefix=session.user.id;
+  const objects=await api('/storage/v1/object/list/image-request-inputs',json('POST',{prefix,search:row.id,limit:10,offset:0}));
+  const uploaded=new Set(objects.map(o=>prefix+'/'+o.name));
+  return expectedPaths(row).filter(path=>!uploaded.has(path));
+}
+async function startResume(row){
+  if(!session||sending||preparing)return;
+  preparing=true;submit.disabled=true;
+  message('Проверяю, какие файлы сохранились…');
+  const owner=session.user.id;
+  try{
+    const latest=await readJob(row.id);
+    if(!latest||latest.status!=='draft'){await refreshSafely();message('Заявка больше не является черновиком. Проверь её статус в списке.');return;}
+    const missing=await missingPaths(latest);
+    if(session?.user?.id!==owner)return;
+    resume={job:latest,missing}; attachments=[];prompt.value=latest.prompt;prompt.readOnly=true;
+    prompt.dispatchEvent(new Event('input'));renderFiles();
+    message(missing.length?'Добавь недостающие файлы и нажми «Продолжить отправку».':'Все файлы уже сохранены. Нажми «Продолжить отправку», чтобы поставить заявку в очередь.');
+    prompt.scrollIntoView({block:'center'});
+  }catch{message('Не удалось проверить черновик. Обнови список и попробуй снова.',true);}
+  finally{preparing=false;submit.disabled=!enabled;}
+}
+function leaveResume(){
+  resume=null;attachments=[];form.reset();prompt.readOnly=false;
+  prompt.dispatchEvent(new Event('input'));renderFiles();
+}
 async function refresh(){
   if(!session)return;
-  const rows=await api('/rest/v1/image_requests?select=id,prompt,status,result_path,created_at&status=neq.draft&order=created_at.desc&limit=20');
+  const owner=session.user.id;
+  const [submitted,drafts]=await Promise.all([
+    api(requestUrl+'?select='+fields+'&status=neq.draft&order=created_at.desc,id.desc&limit=20'),
+    api(requestUrl+'?select='+fields+'&status=eq.draft&order=created_at.desc,id.desc&limit=20')
+  ]);
+  if(session?.user?.id!==owner)return;
+  const rows=[...submitted,...drafts].sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id.localeCompare(a.id));
   $('jobs').replaceChildren(...(rows.length?rows.map(row=>{
     const li=document.createElement('li'), title=document.createElement('span'), small=document.createElement('small');
     title.textContent=row.prompt.length>130?row.prompt.slice(0,130)+'…':row.prompt;
     small.textContent=(statuses[row.status]||'Ожидает')+' · '+new Date(row.created_at).toLocaleString('ru');
     li.append(title,small);
+    if(row.status==='draft'){
+      const retry=document.createElement('button');retry.type='button';retry.className='link';
+      retry.textContent='Продолжить отправку';retry.onclick=()=>startResume(row);li.append(retry);
+    }
     if(row.status==='done'&&row.result_path){
       const download=document.createElement('button');download.type='button';download.className='link';download.textContent='Скачать картинку';
       download.onclick=async()=>{
@@ -40,7 +107,7 @@ async function refresh(){
         try{
           const path=row.result_path;
           if(!session||!path.startsWith(session.user.id+'/')||!/^[-a-f0-9]+\/[-a-f0-9]+[.](png|jpg|webp)$/.test(path))throw Error('invalid path');
-          const response=await fetch(config.url+'/storage/v1/object/authenticated/image-request-results/'+path,{headers:{apikey:config.key,Authorization:'Bearer '+session.access_token}});
+          const response=await fetch(config.url+'/storage/v1/object/authenticated/image-request-results/'+path,{headers:headersFor(session)});
           if(!response.ok)throw Error('download failed');
           const blob=await response.blob();if(!['image/png','image/jpeg','image/webp'].includes(blob.type))throw Error('invalid result');
           const url=URL.createObjectURL(blob), a=document.createElement('a');a.href=url;a.download='illustration.'+path.split('.').pop();document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
@@ -69,50 +136,85 @@ function renderFiles(){
     remove.onclick=()=>{attachments.splice(i,1);renderFiles();message();(list.querySelectorAll('button')[i]||fileInput).focus();};
     row.append(name,remove);return row;
   }));
-  $('file-count').textContent=attachments.length+' из '+maxFiles;
+  const needed=resume?.missing.length;
+  $('file-count').textContent=attachments.length+' из '+(needed??maxFiles);
+  $('cancel-resume').hidden=!resume;$('cancel-resume').disabled=sending;
+  fileInput.disabled=sending||needed===0;
+  if(!sending)submit.textContent=resume?'Продолжить отправку':'Отправить заявку';
+  $('resume-hint').hidden=!resume;
+  $('resume-hint').textContent=resume?(needed?'Нужны исходные файлы № '+resume.missing.map(path=>{
+    const slot=expectedPaths(resume.job).indexOf(path)+1;return slot+' (.'+extension(path)+')';
+  }).join(', ')+' в этом порядке.':'Все файлы уже загружены.'):'';
+
 }
 fileInput.onchange=()=>{
   const selected=[...fileInput.files];fileInput.value='';
   if(sending||!selected.length)return;
   const incoming=selected.map(file=>({file,ext:file.name.split('.').pop()?.toLowerCase()}));
-  if(attachments.length+incoming.length>maxFiles){message('Можно прикрепить не больше 5 файлов к одной заявке.',true);return;}
+  const limit=resume?.missing.length??maxFiles;
+  if(attachments.length+incoming.length>limit){message(resume?'Добавь только перечисленные недостающие файлы.':'Можно прикрепить не больше 5 файлов к одной заявке.',true);return;}
   if(incoming.some(({file,ext})=>!Object.hasOwn(types,ext)||file.size<1||file.size>10*1024*1024)){
     message('Поддерживаются JPG, PNG, WebP, PDF и TXT. Каждый файл должен быть не пустым и не больше 10 МБ.',true);return;
   }
   attachments.push(...incoming);renderFiles();message();
 };
-$('logout').onclick=()=>{state(null);form.reset();attachments=[];renderFiles();prompt.dispatchEvent(new Event('input'));message();};
+$('logout').onclick=()=>{state(null);leaveResume();message();};
+$('cancel-resume').onclick=()=>{leaveResume();message('Черновик сохранён в «Моих заявках».');};
 $('refresh').onclick=refreshSafely;
 prompt.oninput=()=>$('count').textContent=prompt.value.length+' / 4000';
 form.addEventListener('submit',async e=>{
-  e.preventDefault();if(!session||sending)return;
+  e.preventDefault();if(!session||sending||preparing)return;
   const description=prompt.value.trim();
   if(!description){message('Добавь описание задачи.',true);return;}
-  sending=true;submit.disabled=true;fileInput.disabled=true;$('logout').disabled=true;prompt.readOnly=true;
+  if(resume&&(attachments.length!==resume.missing.length||attachments.some(({ext},i)=>{
+    const normalize=x=>x==='jpeg'?'jpg':x;return normalize(ext)!==normalize(extension(resume.missing[i]));
+  }))){message('Добавь недостающие исходные файлы в указанном порядке и формате.',true);return;}
+  sending=true;submit.disabled=true;$('logout').disabled=true;prompt.readOnly=true;
   submit.textContent='Отправляю…';renderFiles();message();
-  const id=crypto.randomUUID(), owner=session.user.id;
-  const files=attachments.map(({file,ext},i)=>({file,ext,path:owner+'/'+id+(i?'-'+(i+1):'')+'.'+ext}));
+  const id=resume?.job.id??crypto.randomUUID(), owner=session.user.id;
+  const names=resume?.missing??attachments.map(({ext},i)=>owner+'/'+id+(i?'-'+(i+1):'')+'.'+ext);
+  const files=attachments.map(({file,ext},i)=>({file,ext,path:names[i]}));
   const request={id,prompt:description,input_path:files[0]?.path??null,status:files.length?'draft':'pending'};
   if(files.length>1)request.extra_input_paths=files.slice(1).map(f=>f.path);
+  let confirmed=false;
   try{
-    await api('/rest/v1/image_requests',json('POST',request,'return=minimal'));
+    if(!resume)await api(requestUrl,json('POST',request,'return=minimal'));
     for(const [i,{file,ext,path}] of files.entries()){
       message('Загружаю файл '+(i+1)+' из '+files.length+'…');
-      await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body:file,type:types[ext]});
+      await api('/storage/v1/object/image-request-inputs/'+path,{method:'POST',body:await file.arrayBuffer(),type:types[ext],signal:AbortSignal.timeout?.(90000)});
     }
-    if(files.length){
-      const rows=await api('/rest/v1/image_requests?id=eq.'+id,json('PATCH',{status:'pending'},'return=representation'));
+    if(resume||files.length){
+      const rows=await api(requestById(id),json('PATCH',{status:'pending'},'return=representation'));
       if(rows?.[0]?.status!=='pending')throw Error('not confirmed');
     }
-    form.reset();attachments=[];prompt.dispatchEvent(new Event('input'));message('Заявка отправлена и добавлена в очередь.');await refreshSafely();
+    confirmed=true;
   }catch(err){
-    message(err.message==='daily_request_limit'?'На сегодня достигнут лимит заявок.':'Отправка не подтверждена. Обнови список заявок перед повторной попыткой.',true);
+    let saved, missing;
+    if(session?.user.id===owner){
+      try{saved=await readJob(id);if(saved?.status==='draft')missing=await missingPaths(saved);}catch{}
+    }
+    if(saved&&saved.status!=='draft')confirmed=true;
+    else if(saved?.status==='draft'){
+      resume={job:saved,missing:missing??expectedPaths(saved)};
+      if(missing)attachments=files.filter(f=>missing.includes(f.path)).map(({file,ext})=>({file,ext}));
+      else attachments=[];
+      message('Загрузка прервалась. Черновик виден в «Моих заявках». Проверь недостающие файлы и продолжи отправку.',true);
+    }else if(!session)message('Сеанс закончился. Войди снова и проверь «Мои заявки» перед повторной отправкой.',true);
+    else message(err.message==='daily_request_limit'?'На сегодня достигнут лимит заявок.':'Отправка не подтверждена. Проверь «Мои заявки» перед повторной попыткой.',true);
   }finally{
-    sending=false;submit.textContent='Отправить заявку';submit.disabled=!enabled;fileInput.disabled=false;$('logout').disabled=false;prompt.readOnly=false;renderFiles();
+    sending=false;submit.disabled=!enabled;$('logout').disabled=false;
+    if(confirmed)leaveResume();else prompt.readOnly=!!resume;
+    renderFiles();
+    if(confirmed)message('Заявка принята и добавлена в очередь. Текущий статус смотри в «Моих заявках».');
+    if(session?.user.id===owner){
+      try{await refresh();}catch{
+        if(confirmed)message('Заявка принята, но список пока не обновился. Не отправляй её повторно. Нажми «Обновить».');
+      }
+    }
   }
 });
 $('setup').hidden=enabled;
 let savedSession=null;
-if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.expires_at>Date.now()/1000)savedSession=saved;}catch{}}
+if(enabled){try{const saved=JSON.parse(sessionStorage.getItem(storageKey));if(saved?.user?.id&&saved.access_token&&(saved.refresh_token||saved.expires_at>Date.now()/1000))savedSession=saved;}catch{}}
 state(savedSession);
 if(savedSession)refreshSafely();

@@ -1,4 +1,4 @@
-<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#172b25"><title>Бюро иллюстраций</title><link rel="stylesheet" href="style.css?v=2"><script type="module" src="app.js?v=2"></script></head>
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="theme-color" content="#172b25"><title>Бюро иллюстраций</title><link rel="stylesheet" href="style.css?v=2"><script type="module" src="app.js?v=3"></script></head>
 <body><main><header><span class="mark" aria-hidden="true">✷</span><span>БЮРО ИЛЛЮСТРАЦИЙ</span><button id="logout" type="button" class="link" hidden>Выйти</button></header>
 <section class="hero"><p class="eyebrow">ПРИЁМ ЗАЯВОК</p><h1>Что нарисуем?</h1><p>Опиши идею и прикрепи примеры или исходные материалы.</p></section>
 <p id="setup" class="notice" hidden>База ещё не подключена. Отправка станет доступна после настройки.</p>
@@ -12,7 +12,7 @@
 <ol id="files" class="file-list" aria-label="Прикреплённые файлы" hidden></ol>
 <span id="file-count" class="muted file-count" aria-live="polite">0 из 5</span>
 </div>
-<button id="submit" class="primary">Отправить заявку</button></form>
+<p id="resume-hint" class="muted" hidden></p><button id="submit" class="primary">Отправить заявку</button> <button id="cancel-resume" type="button" class="link" hidden>Вернуться к новой заявке</button></form>
 <p id="message" aria-live="polite"></p>
 <section id="history" class="card" hidden><div class="labelrow"><h2>Мои заявки</h2><button class="link" id="refresh" type="button">Обновить</button></div><ul id="jobs"></ul></section>
 <footer>Прикрепляй только материалы, которыми можешь поделиться для обработки заявки.</footer></main></body></html>
